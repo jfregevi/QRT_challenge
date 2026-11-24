@@ -10,7 +10,7 @@ Modular machine learning pipeline for the QRT quantitative trading challenge, fo
 * `notebooks/` — Feature/fold setup, individual model training pipelines, and model comparison
 * `notes/` — Experiment logs and working notes
 * `oof/` — Out-of-fold validation predictions and test predictions saved as `.npy` arrays
-* `results/` — Saved validation plots and comparison figures
+* `results/images/` — Saved validation plots and comparison figures
 * `src/` — Reusable feature engineering and helper modules
 * `submission/` — Submission `.csv` files formatted for evaluation
 
@@ -40,7 +40,7 @@ Current raw comparison across models on the shared feature set and fixed folds:
 | **XGBoost** | 52.14% | 55.50% | 59.75% |
 | **Ridge** | 52.06% | 55.12% | 59.48% |
 
-Validation figures are exported to `results/`[cite: 2].
+Validation figures are exported to `results/images/`.
 
 ---
 
