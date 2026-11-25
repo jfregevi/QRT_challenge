@@ -26,27 +26,3 @@ Modular machine learning pipeline for the QRT quantitative trading challenge, fo
   * **CV Accuracy:** Out-of-fold directional accuracy (`pred > 0` vs. `target > 0`).
   * **Top 10% Confidence Accuracy:** Accuracy on the highest-confidence decile (`|pred|`).
   * **Daily Win Rate (`Days > 50%`):** Share of timestamps (`TS`) where daily accuracy exceeds 50%.
-
----
-
-## Baseline Results (Out-Of-Fold)
-
-Current raw comparison across models on the shared feature set and fixed folds:
-
-| Model | CV Acc (%) | Top 10% Conf (%) | Days > 50% (%) |
-| :--- | :---: | :---: | :---: |
-| **CatBoost** | 52.19% | 55.57% | 60.31% |
-| **LightGBM** | 52.18% | 55.74% | 59.79% |
-| **XGBoost** | 52.14% | 55.50% | 59.75% |
-| **Ridge** | 52.06% | 55.12% | 59.48% |
-
-Validation figures are exported to `results/images/`.
-
----
-
-## Environment Setup
-
-```bash
-conda create -n qrt python=3.10
-conda activate qrt
-pip install numpy pandas scikit-learn lightgbm xgboost catboost matplotlib
