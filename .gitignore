@@ -1,12 +1,3 @@
+data
 __pycache__/
 *.py[cod]
-
-/predictions/
-/submission/*.csv
-!/submission/sample_submission.csv
-
-data
-data/
-oof/*.npy
-results/submissions/*.csv
-__pycache__/
