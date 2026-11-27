@@ -102,6 +102,13 @@ def build_features(df, feature_set=None, block=None):
         if feature_set == "v2_full":
             df = _add_momentum_features(df)
             df = _add_volume_features(df)
+        if feature_set == "v3_experimental":
+            df = _add_ts_rel_features(df)
+            df = _add_momentum_features(df)
+            df = _add_volume_features(df)
+            df = _add_vol_rel_features(df)
+            df = _add_risk_adj_features(df)
+            df = _add_group_features(df)
         return df
 
     # Support isolated block comparisons
@@ -111,6 +118,13 @@ def build_features(df, feature_set=None, block=None):
         df = _add_volume_features(df)
     elif block == "only_momentum":
         df = _add_momentum_features(df)
+    elif block == "only_vol_rel":
+        df = _add_vol_rel_features(df)
+    elif block == "only_risk_adj":
+        df = _add_momentum_features(df)
+        df = _add_risk_adj_features(df)
+    elif block == "only_group":
+        df = _add_group_features(df)
     elif block not in (None, "base"):
         raise ValueError(f"Unknown feature block: {block}")
 
