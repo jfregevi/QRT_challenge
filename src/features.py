@@ -36,6 +36,59 @@ def _add_momentum_features(df):
     df["MOM_DIFF_5_20"] = df["AVERAGE_PERF_5"] - df["AVERAGE_PERF_20"]
     return df
 
+def _add_vol_rel_features(df):
+  """Add cross-sectional z-scores and short-to-long ratios for signed volume."""
+  vol_cols = [f"SIGNED_VOLUME_{i}" for i in range(1, 21)]
+  vol_5 = df[vol_cols[:5]].mean(axis=1)
+  vol_20 = df[vol_cols].mean(axis=1)
+  vol_std_20 = df[vol_cols].std(axis=1).replace(0, 1e-8)
+
+  df["VOL_RATIO_5_20"] = vol_5 / (vol_20.abs() + 1e-8)
+  df["VOL_SHARPE_20"] = vol_20 / vol_std_20
+
+  for col_name, series in [
+      ("SIGNED_VOLUME_1", df["SIGNED_VOLUME_1"]),
+      ("VOL_MEAN_5", vol_5),
+      ("VOL_MEAN_20", vol_20),
+  ]:
+    ts_mean = series.groupby(df["TS"]).transform("mean")
+    ts_std = series.groupby(df["TS"]).transform("std").replace(0, 1e-8)
+    df[f"{col_name}_TS_ZSCORE"] = (series - ts_mean) / ts_std
+
+  return df
+
+
+def _add_risk_adj_features(df):
+  """Add volatility-adjusted return ratios and cross-sectional momentum spreads."""
+  vol_20 = df["STD_PERF_20"].replace(0, 1e-8)
+  df["RET_1_TO_VOL_20"] = df["RET_1"] / vol_20
+  df["PERF_5_TO_VOL_20"] = df["AVERAGE_PERF_5"] / vol_20
+  df["PERF_20_TO_VOL_20"] = df["AVERAGE_PERF_20"] / vol_20
+
+  # Relative momentum across allocations at the same timestamp
+  for mom_col in ["MOM_DIFF_3_20", "MOM_DIFF_5_20"]:
+    if mom_col in df.columns:
+      ts_mean = df.groupby("TS")[mom_col].transform("mean")
+      ts_std = df.groupby("TS")[mom_col].transform("std").replace(0, 1e-8)
+      df[f"{mom_col}_TS_ZSCORE"] = (df[mom_col] - ts_mean) / ts_std
+
+  return df
+
+
+def _add_group_features(df):
+  """Add group-level relative features when a GROUP column is present."""
+  if "GROUP" not in df.columns:
+    return df
+
+  for col in ["RET_1", "AVERAGE_PERF_5", "STD_PERF_20"]:
+    grp_mean = df.groupby(["TS", "GROUP"])[col].transform("mean")
+    grp_std = (
+        df.groupby(["TS", "GROUP"])[col].transform("std").replace(0, 1e-8)
+    )
+    df[f"{col}_TS_GROUP_ZSCORE"] = (df[col] - grp_mean) / grp_std
+
+  return df
+
 
 def build_features(df, feature_set=None, block=None):
     """Build engineered features while supporting both legacy feature_set and isolated blocks."""
