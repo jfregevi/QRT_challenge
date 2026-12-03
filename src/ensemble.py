@@ -1,7 +1,4 @@
-"""
-Advanced OOF ensembling, rank-averaging, stacking, threshold calibration,
-and cross-sectional neutralization with memory-efficient submission export.
-"""
+"""OOF ensembling, nested weight/stack optimization, threshold calibration, and submission export."""
 
 from __future__ import annotations
 
@@ -11,196 +8,176 @@ import os
 import sys
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.metrics import accuracy_score
-from sklearn.model_selection import cross_val_score
+from sklearn.metrics import accuracy_score, log_loss
 from sklearn.preprocessing import StandardScaler
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.abspath(os.path.join(SRC_DIR, ".."))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from validation import evaluate_predictions
 
 
-# ---------------------------------------------------------------------------
-# Normalisation helpers
-# ---------------------------------------------------------------------------
+def to_centered_score(arr: np.ndarray, is_prob_centered: bool = True) -> np.ndarray:
+    """Convert OOF array to a comparable centered score around 0.0.
 
-def center_scale(arr: np.ndarray) -> np.ndarray:
-    """Center around decision boundary and scale by std → comparable across models."""
-    centered = arr - float(np.median(arr))
-    std = float(np.std(centered))
-    return (centered / (std + 1e-8)).astype(np.float32)
+    Binary models in v2 already store `prob - 0.5`. Ridge stores raw return predictions.
+    """
+    if is_prob_centered and arr.min() >= -0.51 and arr.max() <= 0.51:
+        # Map (prob - 0.5) to clipped log-odds for cleaner linear/logistic blending
+        p = np.clip(arr + 0.5, 1e-4, 1.0 - 1e-4)
+        return np.log(p / (1.0 - p)).astype(np.float32)
+    std = float(np.std(arr))
+    return ((arr - float(np.mean(arr))) / (std + 1e-8)).astype(np.float32)
 
 
 def rank_normalize(arr: np.ndarray) -> np.ndarray:
-    """Map to uniform [-0.5, 0.5] via rank normalization (robust to outliers)."""
+    """Map to uniform [-0.5, 0.5] via rank normalization."""
     r = arr.argsort().argsort().astype(np.float32)
-    return (r / (len(r) - 1) - 0.5).astype(np.float32)
+    return (r / max(len(r) - 1, 1) - 0.5).astype(np.float32)
 
 
 def cs_neutralize(preds: np.ndarray, ts: pd.Series) -> np.ndarray:
-    """Subtract per-TS median to remove shared daily bias (use only if CV confirms benefit)."""
+    """Subtract per-TS median to remove shared daily bias."""
     s = pd.Series(preds, index=ts.index)
     return (s - s.groupby(ts).transform("median")).to_numpy(dtype=np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Blending
-# ---------------------------------------------------------------------------
-
-def rank_average_blend(oofs: dict[str, np.ndarray], weights: dict[str, float] | None = None) -> np.ndarray:
-    """Rank-normalize each OOF then compute weighted average (default: equal weights)."""
-    if weights is None:
-        weights = {k: 1.0 for k in oofs}
-    total_w = sum(weights[k] for k in oofs if k in weights)
-    blend = np.zeros(len(next(iter(oofs.values()))), dtype=np.float64)
-    for name, arr in oofs.items():
-        w = weights.get(name, 1.0)
-        blend += (w / total_w) * rank_normalize(arr).astype(np.float64)
-    return blend.astype(np.float32)
-
-
-def eval_blend(
-    blend_oof: np.ndarray,
-    y_bin: np.ndarray,
-    ts: pd.Series,
-    folds: np.ndarray,
-    name: str = "blend",
-) -> dict:
-    """Evaluate a blended OOF array on overall, per-fold, top-decile, and daily win rate."""
-    pred_bin = (blend_oof > 0).astype(np.int8)
-    correct = (y_bin == pred_bin).astype(np.float32)
-
-    acc = float(accuracy_score(y_bin, pred_bin) * 100)
-    margin = np.abs(blend_oof)
-    top10_mask = margin >= np.quantile(margin, 0.90)
-    top10_acc = float(correct[top10_mask].mean() * 100)
-    daily_win = float((pd.Series(correct).groupby(ts.to_numpy()).mean() > 0.5).mean() * 100)
-
-    fold_accs = []
-    for f in sorted(np.unique(folds)):
-        if f < 0:
+def weighted_blend(
+    arrays: dict[str, np.ndarray],
+    weights: dict[str, float],
+    use_logit: bool = True,
+) -> np.ndarray:
+    """Weighted average of centered probabilities or log-odds."""
+    total_w = sum(weights.values())
+    if total_w <= 0:
+        raise ValueError("Sum of weights must be positive.")
+    out = np.zeros(len(next(iter(arrays.values()))), dtype=np.float64)
+    for name, w in weights.items():
+        if w <= 0 or name not in arrays:
             continue
-        m = folds == f
-        fold_accs.append(float(accuracy_score(y_bin[m], pred_bin[m]) * 100))
-
-    return {
-        "name": name,
-        "cv_acc_pct": acc,
-        "top10_acc_pct": top10_acc,
-        "daily_win_rate_pct": daily_win,
-        "min_fold_pct": float(np.min(fold_accs)),
-        "std_fold_pct": float(np.std(fold_accs)),
-        "fold_accs_pct": fold_accs,
-        "pos_share_pct": float(pred_bin.mean() * 100),
-    }
+        arr = arrays[name].astype(np.float64)
+        score = to_centered_score(arr) if use_logit else arr
+        out += (w / total_w) * score
+    return out.astype(np.float32)
 
 
-def grid_search_weights(
-    oofs: dict[str, np.ndarray],
-    y_bin: np.ndarray,
-    ts: pd.Series,
-    folds: np.ndarray,
-    n_steps: int = 11,
-) -> tuple[dict[str, float], float]:
-    """
-    Exhaustive grid search over mixture weights for 2-model blends,
-    with equal-weight default for 3+ models as a starting point.
-    Returns (best_weights, best_cv_acc_pct).
-    """
-    names = list(oofs.keys())
-    normed = {k: rank_normalize(v).astype(np.float64) for k, v in oofs.items()}
-    best_acc = -np.inf
-    best_weights: dict[str, float] = {k: 1.0 for k in names}
-
-    if len(names) == 2:
-        a, b = names
-        for alpha in np.linspace(0.0, 1.0, n_steps):
-            blend = alpha * normed[a] + (1.0 - alpha) * normed[b]
-            acc = float(accuracy_score(y_bin, blend > 0) * 100)
-            if acc > best_acc:
-                best_acc = acc
-                best_weights = {a: alpha, b: 1.0 - alpha}
-    else:
-        # Equal weight sweep between best single model and uniform average
-        best_single = max(
-            {k: float(accuracy_score(y_bin, v > 0) * 100) for k, v in normed.items()}.items(),
-            key=lambda x: x[1],
-        )
-        uniform = np.mean(list(normed.values()), axis=0)
-        acc_uniform = float(accuracy_score(y_bin, uniform > 0) * 100)
-        if acc_uniform >= best_single[1]:
-            best_acc = acc_uniform
-            best_weights = {k: 1.0 for k in names}
-        else:
-            best_acc = best_single[1]
-            best_weights = {best_single[0]: 1.0}
-
-    return best_weights, best_acc
-
-
-# ---------------------------------------------------------------------------
-# Meta-stacking
-# ---------------------------------------------------------------------------
-
-def ridge_stacking(
+def optimize_logloss_weights_nested(
     oofs: dict[str, np.ndarray],
     tests: dict[str, np.ndarray],
     y_bin: np.ndarray,
     folds: np.ndarray,
-    alpha: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Train a Ridge meta-learner on rank-normalized OOF predictions
-    using the same purged temporal folds (nested CV to avoid leakage).
-    """
-    names = sorted(oofs.keys())
-    X_meta = np.column_stack([rank_normalize(oofs[n]) for n in names]).astype(np.float32)
-    X_test_meta = np.column_stack([rank_normalize(tests[n]) for n in names]).astype(np.float32)
-    y_meta = y_bin.astype(np.float32)
+    candidate_names: list[str],
+) -> tuple[dict[str, float], np.ndarray, np.ndarray]:
+    """Optimize simplex weights by minimizing OOF log-loss inside nested temporal folds."""
+    logits_oof = np.column_stack([to_centered_score(oofs[n]) for n in candidate_names]).astype(np.float64)
+    logits_test = np.column_stack([to_centered_score(tests[n]) for n in candidate_names]).astype(np.float64)
+    n_models = len(candidate_names)
+    unique_folds = sorted(f for f in np.unique(folds) if f >= 0)
 
-    meta_oof = np.zeros(len(y_meta), dtype=np.float32)
+    nested_oof = np.zeros(len(y_bin), dtype=np.float32)
+    test_accum = np.zeros(len(logits_test), dtype=np.float64)
+    fold_weights = []
+
+    def _fit_weights(X_sub: np.ndarray, y_sub: np.ndarray) -> np.ndarray:
+        def loss_fn(w: np.ndarray) -> float:
+            w_norm = w / np.sum(w)
+            z = np.clip(X_sub @ w_norm, -15.0, 15.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            return float(log_loss(y_sub, p))
+
+        init = np.ones(n_models) / n_models
+        bounds = [(0.0, 1.0)] * n_models
+        cons = {"type": "eq", "fun": lambda w: np.sum(w) - 1.0}
+        res = minimize(loss_fn, init, method="SLSQP", bounds=bounds, constraints=cons)
+        w_opt = np.maximum(res.x, 0.0)
+        return w_opt / np.sum(w_opt)
+
+    for f in unique_folds:
+        tr = (folds != f) & (folds >= 0)
+        va = folds == f
+        w_f = _fit_weights(logits_oof[tr], y_bin[tr])
+        fold_weights.append(w_f)
+        nested_oof[va] = (logits_oof[va] @ w_f).astype(np.float32)
+        test_accum += (logits_test @ w_f) / float(len(unique_folds))
+
+    mean_w = np.mean(fold_weights, axis=0)
+    mean_weights_dict = {n: float(round(w, 4)) for n, w in zip(candidate_names, mean_w)}
+    return mean_weights_dict, nested_oof, test_accum.astype(np.float32)
+
+
+def nested_meta_stacking(
+    oofs: dict[str, np.ndarray],
+    tests: dict[str, np.ndarray],
+    y_bin: np.ndarray,
+    folds: np.ndarray,
+    candidate_names: list[str],
+    method: str = "logreg",
+    reg: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Train a centered meta-learner (LogReg or Ridge) using nested purged folds."""
+    X_meta = np.column_stack([to_centered_score(oofs[n]) for n in candidate_names]).astype(np.float32)
+    X_test_meta = np.column_stack([to_centered_score(tests[n]) for n in candidate_names]).astype(np.float32)
+
+    meta_oof = np.zeros(len(y_bin), dtype=np.float32)
+    test_accum = np.zeros(len(X_test_meta), dtype=np.float64)
     unique_folds = sorted(f for f in np.unique(folds) if f >= 0)
 
     for f in unique_folds:
-        tr = folds != f
+        tr = (folds != f) & (folds >= 0)
         va = folds == f
-        # Exclude purged gap rows (fold == -1) from training
-        tr = tr & (folds >= 0)
         scaler = StandardScaler()
         X_tr_s = scaler.fit_transform(X_meta[tr])
         X_va_s = scaler.transform(X_meta[va])
-        meta_model = Ridge(alpha=alpha)
-        meta_model.fit(X_tr_s, y_meta[tr])
-        meta_oof[va] = meta_model.predict(X_va_s).astype(np.float32)
+        X_te_s = scaler.transform(X_test_meta)
 
-    # Fit final meta-model on all data to get test predictions
-    scaler_final = StandardScaler()
-    X_all_s = scaler_final.fit_transform(X_meta)
-    X_test_s = scaler_final.transform(X_test_meta)
-    final_meta = Ridge(alpha=alpha)
-    final_meta.fit(X_all_s, y_meta)
-    test_meta = final_meta.predict(X_test_s).astype(np.float32)
+        if method == "logreg":
+            clf = LogisticRegression(C=reg, max_iter=500)
+            clf.fit(X_tr_s, y_bin[tr])
+            meta_oof[va] = (clf.predict_proba(X_va_s)[:, 1] - 0.5).astype(np.float32)
+            test_accum += (clf.predict_proba(X_te_s)[:, 1] - 0.5) / float(len(unique_folds))
+        else:
+            mdl = Ridge(alpha=reg)
+            mdl.fit(X_tr_s, y_bin[tr].astype(np.float32) - 0.5)
+            meta_oof[va] = mdl.predict(X_va_s).astype(np.float32)
+            test_accum += mdl.predict(X_te_s) / float(len(unique_folds))
 
-    return meta_oof, test_meta
+    return meta_oof, test_accum.astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Threshold calibration
-# ---------------------------------------------------------------------------
-
-def calibrate_threshold(oof_preds: np.ndarray, y_bin: np.ndarray, search_range: float = 0.1, n_steps: int = 201) -> float:
-    """Find the OOF-optimal decision threshold (should be close to 0.0 for unbiased models)."""
+def nested_threshold_tuning(
+    oof_preds: np.ndarray,
+    y_bin: np.ndarray,
+    folds: np.ndarray,
+    search_range: float = 0.05,
+    n_steps: int = 101,
+) -> tuple[float, float]:
+    """Evaluate threshold tuning in nested CV and return (mean_threshold, nested_acc_pct)."""
     thresholds = np.linspace(-search_range, search_range, n_steps)
-    accs = [float(accuracy_score(y_bin, (oof_preds > t).astype(int))) for t in thresholds]
-    best_t = float(thresholds[int(np.argmax(accs))])
-    best_acc = float(max(accs) * 100)
-    print(f"  Best threshold: {best_t:.4f} → CV Acc {best_acc:.4f}%")
-    return best_t
+    unique_folds = sorted(f for f in np.unique(folds) if f >= 0)
+    nested_correct = np.zeros(len(y_bin), dtype=bool)
+    chosen_ts = []
 
+    for f in unique_folds:
+        tr = (folds != f) & (folds >= 0)
+        va = folds == f
+        best_t = 0.0
+        best_acc = -1.0
+        for t in thresholds:
+            acc = float(np.mean((oof_preds[tr] > t) == y_bin[tr]))
+            if acc > best_acc:
+                best_acc = acc
+                best_t = float(t)
+        chosen_ts.append(best_t)
+        nested_correct[va] = (oof_preds[va] > best_t) == y_bin[va]
 
-# ---------------------------------------------------------------------------
-# Submission generation
-# ---------------------------------------------------------------------------
+    valid_mask = folds >= 0
+    nested_acc_pct = float(nested_correct[valid_mask].mean() * 100.0)
+    return float(np.mean(chosen_ts)), nested_acc_pct
+
 
 def generate_submission(
     test_preds: np.ndarray,
@@ -209,7 +186,7 @@ def generate_submission(
     out_path: str,
     tag: str = "v2",
 ) -> None:
-    """Write a submission CSV from raw test score predictions."""
+    """Write a verified submission CSV from centered test predictions."""
     sample = pd.read_csv(sample_submission_path, index_col="ROW_ID")
     assert len(test_preds) == len(sample), (
         f"Length mismatch: {len(test_preds)} preds vs {len(sample)} rows"
@@ -217,17 +194,13 @@ def generate_submission(
     assert not np.isnan(test_preds).any(), "NaN values detected in test predictions"
 
     sub = pd.DataFrame(
-        {"target": (test_preds > threshold).astype(np.int8)},
+        {"target": (test_preds > threshold).astype(np.int64)},
         index=sample.index,
     )
-    pos_share = sub["target"].mean() * 100
+    pos_share = float(sub["target"].mean() * 100.0)
     sub.to_csv(out_path)
-    print(f"[{tag}] Submission saved → {out_path} | pos_share={pos_share:.2f}%")
+    print(f"[{tag}] Submission saved -> {out_path} | pos_share={pos_share:.2f}%")
 
-
-# ---------------------------------------------------------------------------
-# Main ensemble workflow
-# ---------------------------------------------------------------------------
 
 def run_ensemble_pipeline(
     oof_dir: str,
@@ -237,92 +210,160 @@ def run_ensemble_pipeline(
     sample_submission_path: str,
     tags: list[str] | None = None,
     use_stacking: bool = True,
-) -> None:
-    """
-    Load all OOF/test .npy files, search optimal blend weights,
-    optionally fit a Ridge meta-stacker, calibrate threshold, and write submissions.
-    """
+) -> dict:
+    """Evaluate individual v2 models, nested blends, meta-stackers, and export best submission."""
     y_bin = (y_cont > 0).astype(np.int8)
-
-    # Load purged folds
     purged_folds_path = os.path.join(PROJECT_ROOT, "data", "processed", "purged_folds.npy")
-    folds = np.load(purged_folds_path) if os.path.exists(purged_folds_path) else None
+    folds = np.load(purged_folds_path)
 
-    oofs, tests = {}, {}
+    oofs: dict[str, np.ndarray] = {}
+    tests: dict[str, np.ndarray] = {}
     for fname in sorted(os.listdir(oof_dir)):
-        if fname.endswith("_oof.npy"):
+        if fname.endswith("_oof.npy") and fname.startswith("v2_") and not fname.startswith("v2_ensemble_"):
             tag = fname[: -len("_oof.npy")]
             if tags and tag not in tags:
                 continue
             test_path = os.path.join(oof_dir, fname.replace("_oof.npy", "_test.npy"))
-            oofs[tag] = np.load(os.path.join(oof_dir, fname)).ravel().astype(np.float32)
             if os.path.exists(test_path):
+                oofs[tag] = np.load(os.path.join(oof_dir, fname)).ravel().astype(np.float32)
                 tests[tag] = np.load(test_path).ravel().astype(np.float32)
 
-    print(f"Loaded {len(oofs)} OOF models: {sorted(oofs.keys())}")
+    print(f"Loaded {len(oofs)} v2 OOF/test pairs: {sorted(oofs.keys())}")
 
-    # 1. Individual model evals
-    print("\n--- Individual model OOF accuracy ---")
-    for tag, arr in oofs.items():
-        acc = float(accuracy_score(y_bin, (arr > 0).astype(int)) * 100)
-        print(f"  {tag:25s}: {acc:.4f}%")
-
-    # 2. Optimal blend (rank-averaged)
-    if folds is not None:
-        best_w, best_blend_acc = grid_search_weights(oofs, y_bin, ts_train, folds)
-        print(f"\nBest blend weights: {best_w} → {best_blend_acc:.4f}%")
-        blend_oof = rank_average_blend(oofs, best_w)
-        blend_test = (
-            rank_average_blend(tests, best_w) if set(tests.keys()) == set(oofs.keys()) else None
+    print("\n--- Individual v2 model OOF metrics (threshold=0.0) ---")
+    individual_metrics = {}
+    for tag in sorted(oofs.keys()):
+        m = evaluate_predictions(y_cont, oofs[tag], ts_train, folds=folds, threshold=0.0, name=tag)
+        individual_metrics[tag] = m
+        print(
+            f"  {tag:18s}: CV={m['cv_acc_pct']:.4f}% | Top10={m['top10_acc_pct']:.2f}% "
+            f"| Days>50={m['daily_win_rate_pct']:.2f}% | MinFold={m['min_fold_pct']:.2f}% "
+            f"| Pos={m['pos_share_pct']:.2f}%"
         )
-        metrics = eval_blend(blend_oof, y_bin, ts_train, folds, name="best_blend")
-        print(json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in metrics.items()}, indent=2))
 
-        # Threshold calibration
-        t_opt = calibrate_threshold(blend_oof, y_bin, search_range=0.05)
+    # Candidate sets (diverse top models, excluding weak MLP)
+    top_gbdt = [k for k in ("v2_catboost_bin", "v2_lgbm_bin", "v2_lgbm_bin_w", "v2_xgb_bin") if k in oofs]
+    top_diverse = top_gbdt + [k for k in ("v2_logreg",) if k in oofs]
+    all_v2 = sorted(oofs.keys())
 
-        if blend_test is not None:
-            os.makedirs(submissions_dir, exist_ok=True)
-            generate_submission(
-                blend_test, t_opt, sample_submission_path,
-                os.path.join(submissions_dir, "sub_v2_blend_optimal.csv"), tag="v2_blend_optimal",
-            )
-            # Also write unthresholded (t=0) submission
-            generate_submission(
-                blend_test, 0.0, sample_submission_path,
-                os.path.join(submissions_dir, "sub_v2_blend_t0.csv"), tag="v2_blend_t0",
-            )
+    candidates: dict[str, tuple[np.ndarray, np.ndarray, dict]] = {}
 
-    # 3. Ridge meta-stacking
-    if use_stacking and len(oofs) >= 3 and folds is not None:
-        print("\n--- Ridge meta-stacking ---")
-        stack_oofs = {k: v for k, v in oofs.items() if k in tests}
-        stack_tests = {k: tests[k] for k in stack_oofs}
-        meta_oof, meta_test = ridge_stacking(stack_oofs, stack_tests, y_bin, folds, alpha=1.0)
-        stack_metrics = eval_blend(meta_oof, y_bin, ts_train, folds, name="ridge_stack")
-        print(f"  Ridge Stack OOF: {stack_metrics['cv_acc_pct']:.4f}%  min_fold={stack_metrics['min_fold_pct']:.4f}%")
+    # 1. Equal-weight & diversity-weighted probability/logit averages of top GBDTs
+    if all(k in oofs for k in ("v2_catboost_bin", "v2_lgbm_bin", "v2_xgb_bin")):
+        w_top3 = {"v2_catboost_bin": 0.40, "v2_lgbm_bin": 0.40, "v2_xgb_bin": 0.20}
+        oof_top3 = weighted_blend(oofs, w_top3, use_logit=False)
+        test_top3 = weighted_blend(tests, w_top3, use_logit=False)
+        candidates["blend_cb_lgb_xgb_prob"] = (oof_top3, test_top3, w_top3)
 
-        t_stack = calibrate_threshold(meta_oof, y_bin, search_range=0.05)
+    if len(top_gbdt) >= 2:
+        w_eq = {k: 1.0 for k in top_gbdt}
+        oof_eq = weighted_blend(oofs, w_eq, use_logit=True)
+        test_eq = weighted_blend(tests, w_eq, use_logit=True)
+        candidates["blend_gbdt_equal"] = (oof_eq, test_eq, w_eq)
+
+    # 2. Equal-weight logit average of GBDTs + LogReg
+    if len(top_diverse) >= 2:
+        w_div = {k: 1.0 for k in top_diverse}
+        oof_div = weighted_blend(oofs, w_div, use_logit=True)
+        test_div = weighted_blend(tests, w_div, use_logit=True)
+        candidates["blend_gbdt_logreg_equal"] = (oof_div, test_div, w_div)
+
+    # 3. Nested log-loss optimal weights on top diverse models
+    if len(top_diverse) >= 2:
+        w_opt, oof_opt, test_opt = optimize_logloss_weights_nested(oofs, tests, y_bin, folds, top_diverse)
+        candidates["blend_nested_logloss"] = (oof_opt, test_opt, w_opt)
+
+    # 4. Nested LogisticRegression & Ridge meta-stacking
+    if use_stacking and len(all_v2) >= 3:
+        oof_lr, test_lr = nested_meta_stacking(oofs, tests, y_bin, folds, top_diverse, method="logreg", reg=0.05)
+        candidates["stack_logreg_diverse"] = (oof_lr, test_lr, {"method": "logreg", "models": top_diverse})
+
+        oof_rd, test_rd = nested_meta_stacking(oofs, tests, y_bin, folds, all_v2, method="ridge", reg=100.0)
+        candidates["stack_ridge_all"] = (oof_rd, test_rd, {"method": "ridge", "models": all_v2})
+
+    print("\n--- Ensemble & Stacking Results (Purged Temporal CV) ---")
+    best_name = None
+    best_acc = -1.0
+    best_oof = None
+    best_test = None
+    summary_rows = []
+
+    for cname, (c_oof, c_test, meta_info) in candidates.items():
+        m = evaluate_predictions(y_cont, c_oof, ts_train, folds=folds, threshold=0.0, name=cname)
+        t_nested, nested_acc = nested_threshold_tuning(c_oof, y_bin, folds, search_range=0.08, n_steps=81)
+        m["nested_tuned_acc_pct"] = nested_acc
+        m["nested_mean_thresh"] = t_nested
+        m["meta"] = meta_info
+        summary_rows.append(m)
+        print(
+            f"  {cname:24s}: CV={m['cv_acc_pct']:.4f}% | NestedThreshCV={nested_acc:.4f}% "
+            f"(t={t_nested:+.4f}) | Top10={m['top10_acc_pct']:.2f}% | MinFold={m['min_fold_pct']:.2f}% "
+            f"| Pos={m['pos_share_pct']:.2f}%"
+        )
+        if m["cv_acc_pct"] > best_acc:
+            best_acc = m["cv_acc_pct"]
+            best_name = cname
+            best_oof = c_oof
+            best_test = c_test
+
+    # Also evaluate TS median neutralization on the best ensemble
+    if best_oof is not None:
+        cs_acc = float(accuracy_score(y_bin, (cs_neutralize(best_oof, ts_train) > 0).astype(int)) * 100.0)
+        print(f"\nBest ensemble: {best_name} ({best_acc:.4f}% CV) | TS-Neutralized: {cs_acc:.4f}%")
+
         os.makedirs(submissions_dir, exist_ok=True)
+        np.save(os.path.join(oof_dir, "v2_ensemble_best_oof.npy"), best_oof)
+        np.save(os.path.join(oof_dir, "v2_ensemble_best_test.npy"), best_test)
+
         generate_submission(
-            meta_test, t_stack, sample_submission_path,
-            os.path.join(submissions_dir, "sub_v2_stack.csv"), tag="v2_stack",
+            best_test,
+            0.0,
+            sample_submission_path,
+            os.path.join(submissions_dir, "sub_v2_blend_optimal.csv"),
+            tag=f"{best_name}_t0",
         )
+
+        # Also export tuned-threshold submission only if nested CV improves
+        best_row = next(r for r in summary_rows if r["model"] == best_name)
+        if best_row["nested_tuned_acc_pct"] > best_acc:
+            generate_submission(
+                best_test,
+                best_row["nested_mean_thresh"],
+                sample_submission_path,
+                os.path.join(submissions_dir, "sub_v2_blend_calibrated.csv"),
+                tag=f"{best_name}_calibrated",
+            )
+
+        # Cleanly regenerate stack submission using centered logreg stacker if present
+        if "stack_logreg_diverse" in candidates:
+            generate_submission(
+                candidates["stack_logreg_diverse"][1],
+                0.0,
+                sample_submission_path,
+                os.path.join(submissions_dir, "sub_v2_stack.csv"),
+                tag="stack_logreg_diverse",
+            )
+
+    summary_path = os.path.join(oof_dir, "v2_ensemble_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary_rows, f, indent=2)
+    print(f"Saved ensemble summary -> {summary_path}")
 
     gc.collect()
+    return {"best_name": best_name, "best_cv_acc_pct": best_acc, "summary": summary_rows}
 
 
 if __name__ == "__main__":
-    import sys
-    sys.path.insert(0, SRC_DIR)
-    import pandas as _pd, numpy as _np
-
-    _y_cont = _np.load(os.path.join(PROJECT_ROOT, "data", "processed", "y_cont.npy"))
-    _X_tr = _pd.read_csv(os.path.join(PROJECT_ROOT, "data", "X_train.csv"), index_col="ROW_ID", usecols=["ROW_ID", "TS"])
+    y_df = pd.read_csv(os.path.join(PROJECT_ROOT, "data", "y_train.csv"), index_col="ROW_ID")
+    X_tr_ts = pd.read_csv(
+        os.path.join(PROJECT_ROOT, "data", "X_train.csv"),
+        index_col="ROW_ID",
+        usecols=["ROW_ID", "TS"],
+    )
     run_ensemble_pipeline(
         oof_dir=os.path.join(PROJECT_ROOT, "oof"),
         submissions_dir=os.path.join(PROJECT_ROOT, "results", "submissions"),
-        y_cont=_y_cont,
-        ts_train=_X_tr["TS"],
+        y_cont=y_df["target"].to_numpy(dtype=np.float32),
+        ts_train=X_tr_ts["TS"],
         sample_submission_path=os.path.join(PROJECT_ROOT, "results", "submissions", "sample_submission.csv"),
     )
