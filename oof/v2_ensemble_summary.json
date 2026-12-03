@@ -1,0 +1,157 @@
+[
+  {
+    "model": "blend_cb_lgb_xgb_prob",
+    "cv_acc_pct": 52.580572330587984,
+    "top10_acc_pct": 57.532066345214844,
+    "daily_win_rate_pct": 63.28310864393338,
+    "pos_share_pct": 62.01911310198018,
+    "fold_accs_pct": [
+      52.66338126939297,
+      52.93628913478605,
+      52.34136191212757,
+      52.14997453661443,
+      52.81527539592056
+    ],
+    "min_fold_pct": 52.14997453661443,
+    "std_fold_pct": 0.29363618250857154,
+    "nested_tuned_acc_pct": 52.54680091751997,
+    "nested_mean_thresh": 0.00040000000000000034,
+    "meta": {
+      "v2_catboost_bin": 0.4,
+      "v2_lgbm_bin": 0.4,
+      "v2_xgb_bin": 0.2
+    }
+  },
+  {
+    "model": "blend_gbdt_equal",
+    "cv_acc_pct": 52.56653252964959,
+    "top10_acc_pct": 57.53965377807617,
+    "daily_win_rate_pct": 63.243457573354476,
+    "pos_share_pct": 62.193661978511514,
+    "fold_accs_pct": [
+      52.58749051365553,
+      53.02503870992107,
+      52.229035465694395,
+      52.186488070644074,
+      52.81048506854958
+    ],
+    "min_fold_pct": 52.186488070644074,
+    "std_fold_pct": 0.32511879402063015,
+    "nested_tuned_acc_pct": 52.44643531351445,
+    "nested_mean_thresh": 0.00040000000000000034,
+    "meta": {
+      "v2_catboost_bin": 1.0,
+      "v2_lgbm_bin": 1.0,
+      "v2_lgbm_bin_w": 1.0,
+      "v2_xgb_bin": 1.0
+    }
+  },
+  {
+    "model": "blend_gbdt_logreg_equal",
+    "cv_acc_pct": 52.53446865993895,
+    "top10_acc_pct": 57.494117736816406,
+    "daily_win_rate_pct": 63.441712926249004,
+    "pos_share_pct": 61.810982539420536,
+    "fold_accs_pct": [
+      52.54234031720415,
+      53.10245855206013,
+      52.16918940816853,
+      52.15381806651228,
+      52.709888193759156
+    ],
+    "min_fold_pct": 52.15381806651228,
+    "std_fold_pct": 0.3554615513064712,
+    "nested_tuned_acc_pct": 52.45554221142042,
+    "nested_mean_thresh": -0.0035999999999999977,
+    "meta": {
+      "v2_catboost_bin": 1.0,
+      "v2_lgbm_bin": 1.0,
+      "v2_lgbm_bin_w": 1.0,
+      "v2_xgb_bin": 1.0,
+      "v2_logreg": 1.0
+    }
+  },
+  {
+    "model": "blend_nested_logloss",
+    "cv_acc_pct": 52.53446865993895,
+    "top10_acc_pct": 57.494117736816406,
+    "daily_win_rate_pct": 63.441712926249004,
+    "pos_share_pct": 61.810982539420536,
+    "fold_accs_pct": [
+      52.54234031720415,
+      53.10245855206013,
+      52.16918940816853,
+      52.15381806651228,
+      52.709888193759156
+    ],
+    "min_fold_pct": 52.15381806651228,
+    "std_fold_pct": 0.3554615513064712,
+    "nested_tuned_acc_pct": 52.45554221142042,
+    "nested_mean_thresh": -0.0035999999999999977,
+    "meta": {
+      "v2_catboost_bin": 0.2,
+      "v2_lgbm_bin": 0.2,
+      "v2_lgbm_bin_w": 0.2,
+      "v2_xgb_bin": 0.2,
+      "v2_logreg": 0.2
+    }
+  },
+  {
+    "model": "stack_logreg_diverse",
+    "cv_acc_pct": 52.4927287112032,
+    "top10_acc_pct": 57.644004821777344,
+    "daily_win_rate_pct": 63.00555114988104,
+    "pos_share_pct": 56.88604804268099,
+    "fold_accs_pct": [
+      52.540419032248764,
+      53.070357641904906,
+      52.23455971715833,
+      52.2210798397248,
+      52.398516914645946
+    ],
+    "min_fold_pct": 52.2210798397248,
+    "std_fold_pct": 0.3115283027812716,
+    "nested_tuned_acc_pct": 52.36238623492382,
+    "nested_mean_thresh": -0.0032,
+    "meta": {
+      "method": "logreg",
+      "models": [
+        "v2_catboost_bin",
+        "v2_lgbm_bin",
+        "v2_lgbm_bin_w",
+        "v2_xgb_bin",
+        "v2_logreg"
+      ]
+    }
+  },
+  {
+    "model": "stack_ridge_all",
+    "cv_acc_pct": 52.55154409351266,
+    "top10_acc_pct": 57.761627197265625,
+    "daily_win_rate_pct": 63.00555114988104,
+    "pos_share_pct": 57.04314203155919,
+    "fold_accs_pct": [
+      52.60478207825393,
+      53.04580988708033,
+      52.379110963797736,
+      52.35175985625198,
+      52.37552334326527
+    ],
+    "min_fold_pct": 52.35175985625198,
+    "std_fold_pct": 0.263728299603373,
+    "nested_tuned_acc_pct": 52.39312201535651,
+    "nested_mean_thresh": -0.0023999999999999994,
+    "meta": {
+      "method": "ridge",
+      "models": [
+        "v2_catboost_bin",
+        "v2_lgbm_bin",
+        "v2_lgbm_bin_w",
+        "v2_logreg",
+        "v2_mlp_bin",
+        "v2_ridge",
+        "v2_xgb_bin"
+      ]
+    }
+  }
+]
