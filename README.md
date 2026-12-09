@@ -56,7 +56,7 @@ All features are computed in `float32` using vectorized NumPy/Pandas operations 
 - **`volume`:** Clean short-term flow (`SIGNED_VOLUME_2..6`), volume surge ratios, volume Sharpe, rolling return–volume correlations (`10, 20` days), `RET_1 * SIGNED_VOLUME_1`, and price–volume divergence.
 - **`turnover`:** Return-to-turnover and volume-to-turnover ratios (`RET_1`, 5d/20d returns, 20d volume divided by `MEDIAN_DAILY_TURNOVER`).
 - **`cross_sectional`:** Within-`TS` and within-`(TS, GROUP)` z-scores, percentile ranks, market dispersion, and group-vs-market spreads.
-- **`allocation`:** Per-allocation historical directional hit ratio, Sharpe, mean/std return, and `RET_1` z-score relative to the allocation's own history.
+- **`allocation`:** Strictly causal expanding per-allocation directional hit ratio, Sharpe, mean/std return, and `RET_1` z-score (`shift(1)` sorted by `TS` — zero future-date leakage).
 - **`market_regime`:** Daily cross-sectional market mean, dispersion, skewness, breadth (`MKT_PCT_POS_RET1`), market Sharpe, and allocation-vs-market spreads.
 
 ---
@@ -70,9 +70,9 @@ python -u src/train.py --mode ablation
 # 2. Problem formulation comparison (binary vs. regression vs. |target| sample weighting)
 python -u src/train.py --mode formulations
 
-# 3. Train all diverse model families with time-decay (500d half-life) & 2-seed bagging, then ensemble
-python -u src/train.py --mode train_all --ts-decay-halflife 500 --n-seeds 2
+# 3. Train the v3 multi-model suite (causal top-90 features, hl=0, ExtraTrees + LGBM + CatBoost + XGB + LogReg) & ensemble
+python -u src/train.py --mode train_v3
 
-# 4. Run standalone ensembling (rank-averaging, Ridge meta-stacking, threshold calibration)
+# 4. Run standalone ensembling (probability/logit averaging, nested meta-stacking, threshold calibration)
 python -u src/ensemble.py
 ```
