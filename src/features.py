@@ -113,6 +113,20 @@ def _add_risk_shape_block(ret_mat: np.ndarray, feats: dict[str, np.ndarray]) -> 
     feats["SKEW_20"] = np.clip(m3 / (denom_std ** 3), -10.0, 10.0).astype(np.float32)
     feats["KURT_20"] = np.clip(m4 / (denom_std ** 4) - 3.0, -10.0, 30.0).astype(np.float32)
 
+    # Exponentially weighted moving average returns & volatility (RET_1 is index 0)
+    lags = np.arange(20, dtype=np.float32)
+    for hl in (3, 7):
+        w = np.exp(-np.log(2.0) * lags / float(hl)).astype(np.float32)
+        w_mat = np.where(valid, w[None, :], 0.0)
+        w_sum = np.maximum(w_mat.sum(axis=1), 1e-8)
+        ewma_mean = (np.where(valid, ret_mat, 0.0) * w_mat).sum(axis=1) / w_sum
+        feats[f"EWMA_PERF_{hl}"] = ewma_mean.astype(np.float32)
+        if hl == 7:
+            diff2 = np.where(valid, (ret_mat - ewma_mean[:, None]) ** 2, 0.0)
+            ewma_std = np.sqrt((diff2 * w_mat).sum(axis=1) / w_sum).astype(np.float32)
+            feats["EWMA_STD_7"] = ewma_std
+            feats["EWMA_SHARPE_7"] = (ewma_mean / (ewma_std + 1e-6)).astype(np.float32)
+
 
 def _add_momentum_block(ret_mat: np.ndarray, feats: dict[str, np.ndarray]) -> None:
     """Momentum vs mean-reversion spreads, hit ratios, and return autocorrelation."""
@@ -138,6 +152,17 @@ def _add_momentum_block(ret_mat: np.ndarray, feats: dict[str, np.ndarray]) -> No
     signs_5 = np.sign(np.where(np.isnan(ret_mat[:, :5]), 0.0, ret_mat[:, :5]))
     flips_5 = (signs_5[:, :-1] * signs_5[:, 1:] < 0).sum(axis=1).astype(np.float32)
     feats["SIGN_FLIPS_5"] = flips_5
+
+    # Short-term reversal/continuation & volatility-normalized returns
+    ret_2 = np.where(np.isnan(ret_mat[:, 1]), 0.0, ret_mat[:, 1]).astype(np.float32)
+    ret_3 = np.where(np.isnan(ret_mat[:, 2]), 0.0, ret_mat[:, 2]).astype(np.float32)
+    std_20 = feats.get("STD_PERF_20", _safe_nanstd(ret_mat, axis=1))
+    feats["RET1_X_RET2"] = (ret_1 * ret_2).astype(np.float32)
+    feats["RET1_PLUS_RET2"] = (ret_1 + ret_2).astype(np.float32)
+    feats["RET1_MINUS_RET2"] = (ret_1 - ret_2).astype(np.float32)
+    feats["RET_1_TO_STD20"] = (ret_1 / (std_20 + 1e-6)).astype(np.float32)
+    feats["RET_2_TO_STD20"] = (ret_2 / (std_20 + 1e-6)).astype(np.float32)
+    feats["RET_3_TO_STD20"] = (ret_3 / (std_20 + 1e-6)).astype(np.float32)
 
 
 def _add_volume_block(ret_mat: np.ndarray, vol_mat: np.ndarray, feats: dict[str, np.ndarray]) -> None:
@@ -168,6 +193,17 @@ def _add_volume_block(ret_mat: np.ndarray, vol_mat: np.ndarray, feats: dict[str,
         (avg_5 / (std_20 + 1e-6)) - (vol_2_6 / (vol_std_20 + 1e-6))
     ).astype(np.float32)
 
+    # Signed-volume-weighted returns
+    valid_rv = (~np.isnan(ret_mat)) & (~np.isnan(vol_mat))
+    r_clean = np.where(valid_rv, ret_mat, 0.0)
+    v_clean = np.where(valid_rv, vol_mat, 0.0)
+    feats["VOL_WEIGHTED_RET_20"] = (
+        (r_clean * v_clean).sum(axis=1) / (np.abs(v_clean).sum(axis=1) + 1e-6)
+    ).astype(np.float32)
+    feats["VOL_WEIGHTED_RET_2_6"] = (
+        (r_clean[:, 1:6] * v_clean[:, 1:6]).sum(axis=1) / (np.abs(v_clean[:, 1:6]).sum(axis=1) + 1e-6)
+    ).astype(np.float32)
+
 
 def _add_turnover_block(df: pd.DataFrame, ret_mat: np.ndarray, feats: dict[str, np.ndarray]) -> None:
     """Turnover-adjusted return and flow ratios."""
@@ -193,7 +229,7 @@ def _add_cross_sectional_block(
     has_group = "GROUP" in df.columns
 
     ts_cols = ["RET_1", "AVERAGE_PERF_5", "AVERAGE_PERF_20", "STD_PERF_20", "MEDIAN_DAILY_TURNOVER"]
-    for optional_col in ("MOM_DIFF_1_20", "VOL_MEAN_2_6", "VOL_MEAN_20"):
+    for optional_col in ("MOM_DIFF_1_20", "VOL_MEAN_2_6", "VOL_MEAN_20", "EWMA_PERF_7"):
         if optional_col in feats:
             ts_cols.append(optional_col)
 
@@ -228,6 +264,8 @@ def _add_cross_sectional_block(
             feats[f"{col}_TS_GROUP_ZSCORE"] = ((arr - g_mean) / (g_std + 1e-8)).astype(np.float32)
             feats[f"{col}_TS_GROUP_PCTRANK"] = g.rank(pct=True, na_option="keep").fillna(0.5).to_numpy(dtype=np.float32)
             feats[f"{col}_GROUP_VS_MKT"] = (g_mean - ts_mean).astype(np.float32)
+            if col in ("RET_1", "AVERAGE_PERF_5"):
+                feats[f"{col}_MINUS_GROUP_MEAN"] = (arr - g_mean).astype(np.float32)
 
 
 def _add_allocation_block(
@@ -236,43 +274,58 @@ def _add_allocation_block(
     feats: dict[str, np.ndarray],
     oof_fold_assignments: np.ndarray | None = None,
 ) -> None:
-    """Causal per-allocation statistics (purged OOF to avoid leakage).
+    """Strictly causal expanding per-allocation statistics sorted chronologically by TS.
 
-    For each allocation, compute its long-term directional bias, volatility,
-    and Sharpe using only past data relative to the current fold assignment.
-    If `oof_fold_assignments` is None, we approximate with a global leave-one-out
-    mean (safe because ALLOCATION appears in both train and test identically).
+    At timestamp t, each allocation only uses observations from timestamps < t
+    (via shift(1) on chronological order), guaranteeing zero future-date leakage.
     """
-    has_alloc = "ALLOCATION" in df.columns
-    if not has_alloc:
+    if "ALLOCATION" not in df.columns:
         return
 
-    alloc = df["ALLOCATION"]
     ret_1 = np.where(np.isnan(ret_mat[:, 0]), np.nan, ret_mat[:, 0]).astype(np.float32)
     avg_20 = feats.get("AVERAGE_PERF_20", _safe_nanmean(ret_mat, axis=1))
     std_20 = feats.get("STD_PERF_20", _safe_nanstd(ret_mat, axis=1))
 
-    s_ret1 = pd.Series(ret_1, index=df.index)
-    s_avg20 = pd.Series(avg_20, index=df.index)
-    s_std20 = pd.Series(std_20, index=df.index)
+    work = pd.DataFrame(
+        {
+            "TS": df["TS"].to_numpy(),
+            "ALLOCATION": df["ALLOCATION"].to_numpy(),
+            "RET_1": ret_1,
+            "AVG_20": avg_20,
+            "STD_20": std_20,
+            "IS_POS": (ret_1 > 0).astype(np.float32),
+        },
+        index=df.index,
+    )
+    work["_orig_pos"] = np.arange(len(work), dtype=np.int32)
+    work = work.sort_values(["TS", "_orig_pos"], kind="mergesort")
 
-    # Global allocation-level mean/std (causally safe: same allocations in test)
-    alloc_mean_ret1 = s_ret1.groupby(alloc).transform("mean").to_numpy(dtype=np.float32)
-    alloc_std_ret1 = s_ret1.groupby(alloc).transform("std").replace(0, 1e-8).to_numpy(dtype=np.float32)
-    alloc_mean_avg20 = s_avg20.groupby(alloc).transform("mean").to_numpy(dtype=np.float32)
-    alloc_mean_std20 = s_std20.groupby(alloc).transform("mean").to_numpy(dtype=np.float32)
-    alloc_sharpe = (alloc_mean_avg20 / (alloc_mean_std20 + 1e-6)).astype(np.float32)
-    alloc_hit_ratio = (s_ret1.gt(0)).groupby(alloc).transform("mean").to_numpy(dtype=np.float32)
+    g = work.groupby("ALLOCATION", sort=False)
+    alloc_mean_ret1 = g["RET_1"].transform(lambda s: s.expanding(min_periods=5).mean().shift(1)).fillna(0.0).to_numpy(dtype=np.float32)
+    alloc_std_ret1 = g["RET_1"].transform(lambda s: s.expanding(min_periods=5).std().shift(1)).fillna(1e-3).replace(0.0, 1e-3).to_numpy(dtype=np.float32)
+    alloc_mean_avg20 = g["AVG_20"].transform(lambda s: s.expanding(min_periods=5).mean().shift(1)).fillna(0.0).to_numpy(dtype=np.float32)
+    alloc_mean_std20 = g["STD_20"].transform(lambda s: s.expanding(min_periods=5).mean().shift(1)).fillna(1e-3).replace(0.0, 1e-3).to_numpy(dtype=np.float32)
+    alloc_hit_ratio = g["IS_POS"].transform(lambda s: s.expanding(min_periods=5).mean().shift(1)).fillna(0.5).to_numpy(dtype=np.float32)
+
+    # Restore original row order
+    inv_order = np.argsort(work["_orig_pos"].to_numpy())
+    alloc_mean_ret1 = alloc_mean_ret1[inv_order]
+    alloc_std_ret1 = alloc_std_ret1[inv_order]
+    alloc_mean_avg20 = alloc_mean_avg20[inv_order]
+    alloc_mean_std20 = alloc_mean_std20[inv_order]
+    alloc_hit_ratio = alloc_hit_ratio[inv_order]
 
     feats["ALLOC_MEAN_RET1"] = alloc_mean_ret1
     feats["ALLOC_STD_RET1"] = alloc_std_ret1
     feats["ALLOC_MEAN_AVG20"] = alloc_mean_avg20
-    feats["ALLOC_SHARPE"] = alloc_sharpe
+    feats["ALLOC_SHARPE"] = (alloc_mean_avg20 / (alloc_mean_std20 + 1e-6)).astype(np.float32)
     feats["ALLOC_HIT_RATIO"] = alloc_hit_ratio
 
-    # Deviation of this row's RET_1 vs allocation's own historical mean
-    feats["RET1_VS_ALLOC_MEAN"] = (ret_1 - alloc_mean_ret1).astype(np.float32)
-    feats["RET1_ALLOC_ZSCORE"] = ((ret_1 - alloc_mean_ret1) / (alloc_std_ret1 + 1e-6)).astype(np.float32)
+    ret_1_clean = np.where(np.isnan(ret_1), 0.0, ret_1).astype(np.float32)
+    feats["RET1_VS_ALLOC_MEAN"] = (ret_1_clean - alloc_mean_ret1).astype(np.float32)
+    feats["RET1_ALLOC_ZSCORE"] = ((ret_1_clean - alloc_mean_ret1) / (alloc_std_ret1 + 1e-6)).astype(np.float32)
+    del work
+    gc.collect()
 
 
 def _add_market_regime_block(
@@ -379,3 +432,21 @@ def build_features(
     del ret_mat, vol_mat, feats, feat_df
     gc.collect()
     return out
+
+
+def build_train_test_features(
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    blocks: tuple[str, ...] | list[str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build causal features jointly over [X_train, X_test] so test inherits train history."""
+    n_train = len(X_train)
+    combined = pd.concat([X_train, X_test], axis=0)
+    feat_all = build_features(combined, blocks=blocks)
+    del combined
+    gc.collect()
+    X_tr_feat = feat_all.iloc[:n_train].copy()
+    X_te_feat = feat_all.iloc[n_train:].copy()
+    del feat_all
+    gc.collect()
+    return X_tr_feat, X_te_feat
