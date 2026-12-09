@@ -210,8 +210,9 @@ def run_ensemble_pipeline(
     sample_submission_path: str,
     tags: list[str] | None = None,
     use_stacking: bool = True,
+    prefix: str = "v2_",
 ) -> dict:
-    """Evaluate individual v2 models, nested blends, meta-stackers, and export best submission."""
+    """Evaluate individual models matching `prefix`, nested blends, meta-stackers, and export best submission."""
     y_bin = (y_cont > 0).astype(np.int8)
     purged_folds_path = os.path.join(PROJECT_ROOT, "data", "processed", "purged_folds.npy")
     folds = np.load(purged_folds_path)
@@ -219,7 +220,7 @@ def run_ensemble_pipeline(
     oofs: dict[str, np.ndarray] = {}
     tests: dict[str, np.ndarray] = {}
     for fname in sorted(os.listdir(oof_dir)):
-        if fname.endswith("_oof.npy") and fname.startswith("v2_") and not fname.startswith("v2_ensemble_"):
+        if fname.endswith("_oof.npy") and fname.startswith(prefix) and not fname.startswith(f"{prefix}ensemble_"):
             tag = fname[: -len("_oof.npy")]
             if tags and tag not in tags:
                 continue
@@ -228,45 +229,70 @@ def run_ensemble_pipeline(
                 oofs[tag] = np.load(os.path.join(oof_dir, fname)).ravel().astype(np.float32)
                 tests[tag] = np.load(test_path).ravel().astype(np.float32)
 
-    print(f"Loaded {len(oofs)} v2 OOF/test pairs: {sorted(oofs.keys())}")
+    print(f"Loaded {len(oofs)} {prefix}* OOF/test pairs: {sorted(oofs.keys())}")
 
-    print("\n--- Individual v2 model OOF metrics (threshold=0.0) ---")
+    print(f"\n--- Individual {prefix}* model OOF metrics (threshold=0.0) ---")
     individual_metrics = {}
     for tag in sorted(oofs.keys()):
         m = evaluate_predictions(y_cont, oofs[tag], ts_train, folds=folds, threshold=0.0, name=tag)
         individual_metrics[tag] = m
         print(
-            f"  {tag:18s}: CV={m['cv_acc_pct']:.4f}% | Top10={m['top10_acc_pct']:.2f}% "
+            f"  {tag:20s}: CV={m['cv_acc_pct']:.4f}% | Top10={m['top10_acc_pct']:.2f}% "
             f"| Days>50={m['daily_win_rate_pct']:.2f}% | MinFold={m['min_fold_pct']:.2f}% "
             f"| Pos={m['pos_share_pct']:.2f}%"
         )
 
-    # Candidate sets (diverse top models, excluding weak MLP)
-    top_gbdt = [k for k in ("v2_catboost_bin", "v2_lgbm_bin", "v2_lgbm_bin_w", "v2_xgb_bin") if k in oofs]
-    top_diverse = top_gbdt + [k for k in ("v2_logreg",) if k in oofs]
-    all_v2 = sorted(oofs.keys())
+    # Candidate sets (auto-detect GBDTs and diverse linear models for any prefix)
+    top_gbdt = [k for k in sorted(oofs.keys()) if any(g in k for g in ("catboost", "lgbm", "xgb"))]
+    top_diverse = top_gbdt + [k for k in sorted(oofs.keys()) if "logreg" in k]
+    all_models = sorted(oofs.keys())
 
     candidates: dict[str, tuple[np.ndarray, np.ndarray, dict]] = {}
 
-    # 1. Equal-weight & diversity-weighted probability/logit averages of top GBDTs
-    if all(k in oofs for k in ("v2_catboost_bin", "v2_lgbm_bin", "v2_xgb_bin")):
-        w_top3 = {"v2_catboost_bin": 0.40, "v2_lgbm_bin": 0.40, "v2_xgb_bin": 0.20}
-        oof_top3 = weighted_blend(oofs, w_top3, use_logit=False)
-        test_top3 = weighted_blend(tests, w_top3, use_logit=False)
-        candidates["blend_cb_lgb_xgb_prob"] = (oof_top3, test_top3, w_top3)
-
+    # 1. Probability average of top GBDTs (40/40/20 if 3 main GBDTs, or equal probability average)
     if len(top_gbdt) >= 2:
+        w_prob = {k: 1.0 for k in top_gbdt}
+        candidates["blend_gbdt_prob_equal"] = (
+            weighted_blend(oofs, w_prob, use_logit=False),
+            weighted_blend(tests, w_prob, use_logit=False),
+            w_prob,
+        )
         w_eq = {k: 1.0 for k in top_gbdt}
-        oof_eq = weighted_blend(oofs, w_eq, use_logit=True)
-        test_eq = weighted_blend(tests, w_eq, use_logit=True)
-        candidates["blend_gbdt_equal"] = (oof_eq, test_eq, w_eq)
+        candidates["blend_gbdt_logit_equal"] = (
+            weighted_blend(oofs, w_eq, use_logit=True),
+            weighted_blend(tests, w_eq, use_logit=True),
+            w_eq,
+        )
+
+    if all(f"{prefix}{m}" in oofs for m in ("lgbm_et", "catboost_bin", "lgbm_bin", "xgb_bin")):
+        w_et_top4 = {
+            f"{prefix}lgbm_et": 0.40,
+            f"{prefix}catboost_bin": 0.30,
+            f"{prefix}lgbm_bin": 0.20,
+            f"{prefix}xgb_bin": 0.10,
+        }
+        candidates["blend_et_cb_lg_xgb_prob"] = (
+            weighted_blend(oofs, w_et_top4, use_logit=False),
+            weighted_blend(tests, w_et_top4, use_logit=False),
+            w_et_top4,
+        )
+
+    if all(f"{prefix}{m}" in oofs for m in ("catboost_bin", "lgbm_bin", "xgb_bin")):
+        w_top3 = {f"{prefix}catboost_bin": 0.40, f"{prefix}lgbm_bin": 0.40, f"{prefix}xgb_bin": 0.20}
+        candidates["blend_cb_lgb_xgb_prob"] = (
+            weighted_blend(oofs, w_top3, use_logit=False),
+            weighted_blend(tests, w_top3, use_logit=False),
+            w_top3,
+        )
 
     # 2. Equal-weight logit average of GBDTs + LogReg
-    if len(top_diverse) >= 2:
+    if len(top_diverse) > len(top_gbdt):
         w_div = {k: 1.0 for k in top_diverse}
-        oof_div = weighted_blend(oofs, w_div, use_logit=True)
-        test_div = weighted_blend(tests, w_div, use_logit=True)
-        candidates["blend_gbdt_logreg_equal"] = (oof_div, test_div, w_div)
+        candidates["blend_gbdt_logreg_equal"] = (
+            weighted_blend(oofs, w_div, use_logit=True),
+            weighted_blend(tests, w_div, use_logit=True),
+            w_div,
+        )
 
     # 3. Nested log-loss optimal weights on top diverse models
     if len(top_diverse) >= 2:
@@ -274,12 +300,12 @@ def run_ensemble_pipeline(
         candidates["blend_nested_logloss"] = (oof_opt, test_opt, w_opt)
 
     # 4. Nested LogisticRegression & Ridge meta-stacking
-    if use_stacking and len(all_v2) >= 3:
+    if use_stacking and len(all_models) >= 3:
         oof_lr, test_lr = nested_meta_stacking(oofs, tests, y_bin, folds, top_diverse, method="logreg", reg=0.05)
         candidates["stack_logreg_diverse"] = (oof_lr, test_lr, {"method": "logreg", "models": top_diverse})
 
-        oof_rd, test_rd = nested_meta_stacking(oofs, tests, y_bin, folds, all_v2, method="ridge", reg=100.0)
-        candidates["stack_ridge_all"] = (oof_rd, test_rd, {"method": "ridge", "models": all_v2})
+        oof_rd, test_rd = nested_meta_stacking(oofs, tests, y_bin, folds, all_models, method="ridge", reg=100.0)
+        candidates["stack_ridge_all"] = (oof_rd, test_rd, {"method": "ridge", "models": all_models})
 
     print("\n--- Ensemble & Stacking Results (Purged Temporal CV) ---")
     best_name = None
@@ -312,14 +338,14 @@ def run_ensemble_pipeline(
         print(f"\nBest ensemble: {best_name} ({best_acc:.4f}% CV) | TS-Neutralized: {cs_acc:.4f}%")
 
         os.makedirs(submissions_dir, exist_ok=True)
-        np.save(os.path.join(oof_dir, "v2_ensemble_best_oof.npy"), best_oof)
-        np.save(os.path.join(oof_dir, "v2_ensemble_best_test.npy"), best_test)
+        np.save(os.path.join(oof_dir, f"{prefix}ensemble_best_oof.npy"), best_oof)
+        np.save(os.path.join(oof_dir, f"{prefix}ensemble_best_test.npy"), best_test)
 
         generate_submission(
             best_test,
             0.0,
             sample_submission_path,
-            os.path.join(submissions_dir, "sub_v2_blend_optimal.csv"),
+            os.path.join(submissions_dir, f"sub_{prefix}blend_optimal.csv"),
             tag=f"{best_name}_t0",
         )
 
@@ -330,7 +356,7 @@ def run_ensemble_pipeline(
                 best_test,
                 best_row["nested_mean_thresh"],
                 sample_submission_path,
-                os.path.join(submissions_dir, "sub_v2_blend_calibrated.csv"),
+                os.path.join(submissions_dir, f"sub_{prefix}blend_calibrated.csv"),
                 tag=f"{best_name}_calibrated",
             )
 
@@ -340,11 +366,11 @@ def run_ensemble_pipeline(
                 candidates["stack_logreg_diverse"][1],
                 0.0,
                 sample_submission_path,
-                os.path.join(submissions_dir, "sub_v2_stack.csv"),
+                os.path.join(submissions_dir, f"sub_{prefix}stack.csv"),
                 tag="stack_logreg_diverse",
             )
 
-    summary_path = os.path.join(oof_dir, "v2_ensemble_summary.json")
+    summary_path = os.path.join(oof_dir, f"{prefix}ensemble_summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary_rows, f, indent=2)
     print(f"Saved ensemble summary -> {summary_path}")
