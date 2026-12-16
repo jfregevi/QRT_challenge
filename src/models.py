@@ -70,8 +70,11 @@ def _prepare_feature_matrix(
     """Select features in float32 (with optional categorical GROUP)."""
     X = df[features].copy()
     for col in X.columns:
-        if col == "GROUP" and use_group_cat:
-            X[col] = X[col].fillna(-1).astype(np.int32).astype("category")
+        if col in ("GROUP", "ALLOCATION") and use_group_cat:
+            if col == "ALLOCATION" and X[col].dtype == object:
+                X[col] = X[col].astype("category")
+            else:
+                X[col] = X[col].fillna(-1).astype(np.int32).astype("category")
         else:
             X[col] = X[col].astype(np.float32)
     return X

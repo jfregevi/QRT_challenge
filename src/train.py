@@ -362,9 +362,94 @@ def run_train_v3(blocks: tuple[str, ...], n_keep: int = 90) -> None:
     )
 
 
+def run_train_v4(blocks: tuple[str, ...], n_keep: int = 90) -> None:
+    """Train the leak-free v4 multi-model suite (causal + factor_idio, top-90, hl=0, ET + ET_reg + LGBM + CB + XGB + LogReg)."""
+    X_raw, y_cont, X_test_raw = load_raw_data(load_test=True)
+    ts_train = X_raw["TS"]
+    splitter = PurgedTemporalKFold(n_splits=5, purge_gap=20)
+
+    print(f"[v4] Building strictly causal features with blocks: {blocks}")
+    X_feat, X_test_feat = build_train_test_features(X_raw, X_test_raw, blocks=blocks)
+    all_excl = EXCLUDE_COLS | {"ALLOCATION"}
+    del X_raw, X_test_raw
+    gc.collect()
+
+    features = prune_features(X_feat, y_cont, ts_train, exclude_cols=all_excl, splitter=splitter, n_keep=n_keep)
+
+    oof_dir = os.path.join(PROJECT_ROOT, "oof")
+    os.makedirs(oof_dir, exist_ok=True)
+    os.makedirs(os.path.join(PROJECT_ROOT, "data", "processed"), exist_ok=True)
+    np.save(
+        os.path.join(PROJECT_ROOT, "data", "processed", "purged_folds.npy"),
+        splitter.get_fold_assignments(ts_train),
+    )
+
+    v4_specs = [
+        ("v4_lgbm_et", "lgbm_bin", 3, {"extra_trees": True, "num_leaves": 31, "max_depth": 6, "min_child_samples": 350, "learning_rate": 0.015}),
+        ("v4_lgbm_et_reg", "lgbm_bin", 3, {"extra_trees": True, "num_leaves": 47, "max_depth": 7, "min_child_samples": 500, "colsample_bytree": 0.5, "reg_lambda": 15.0, "reg_alpha": 4.0, "learning_rate": 0.015}),
+        ("v4_lgbm_bin", "lgbm_bin", 3, None),
+        ("v4_catboost_bin", "catboost_bin", 2, None),
+        ("v4_xgb_bin", "xgb_bin", 2, None),
+        ("v4_logreg", "logreg", 1, None),
+    ]
+
+    results = []
+    for tag, model_name, seeds, override in v4_specs:
+        t0 = time.perf_counter()
+        oof, test_preds, m = run_cv_experiment(
+            model_name=model_name,
+            X_train_df=X_feat,
+            y_cont=y_cont,
+            ts_train=ts_train,
+            features=features,
+            splitter=splitter,
+            X_test_df=X_test_feat,
+            weight_mode="none",
+            ts_decay_halflife=0,
+            use_group_cat=True,
+            params_override=override,
+            n_seeds=seeds,
+            label=tag,
+        )
+        m["n_features"] = len(features)
+        m["elapsed_s"] = time.perf_counter() - t0
+        results.append(m)
+
+        np.save(os.path.join(oof_dir, f"{tag}_oof.npy"), oof)
+        if test_preds is not None:
+            np.save(os.path.join(oof_dir, f"{tag}_test.npy"), test_preds)
+
+        print(
+            f"[{tag:18s}] CV={m['cv_acc_pct']:.4f}% | 120d_HO={m['holdout_120d_pct']:.2f}% "
+            f"| Top10={m['top10_acc_pct']:.2f}% | MinFold={m['min_fold_pct']:.2f}% "
+            f"| Days>50={m['daily_win_rate_pct']:.2f}% ({m['elapsed_s']:.1f}s)"
+        )
+        del oof, test_preds
+        gc.collect()
+
+    print_metrics_table(results)
+    metrics_path = os.path.join(oof_dir, "v4_metrics_summary.json")
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2)
+    print(f"\nSaved v4 metrics summary to {metrics_path}")
+
+    print("\n--- Running v4 ensemble pipeline ---")
+    from ensemble import run_ensemble_pipeline
+    run_ensemble_pipeline(
+        oof_dir=oof_dir,
+        submissions_dir=os.path.join(PROJECT_ROOT, "results", "submissions"),
+        y_cont=y_cont,
+        ts_train=ts_train,
+        sample_submission_path=os.path.join(PROJECT_ROOT, "results", "submissions", "sample_submission.csv"),
+        tags=[t for t, _, _, _ in v4_specs],
+        use_stacking=True,
+        prefix="v4_",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="QRT Challenge leak-free training pipeline")
-    parser.add_argument("--mode", choices=["ablation", "formulations", "train_all", "train_v3"], required=True)
+    parser.add_argument("--mode", choices=["ablation", "formulations", "train_all", "train_v3", "train_v4"], required=True)
     parser.add_argument("--blocks", nargs="+", default=list(ALL_BLOCKS))
     parser.add_argument("--weight-mode", default="none", choices=["none", "abs_clipped", "log_abs", "sqrt_abs"])
     parser.add_argument("--ts-decay-halflife", type=int, default=0, help="Exponential time-decay half-life in days (0=off)")
@@ -387,6 +472,8 @@ def main() -> None:
         )
     elif args.mode == "train_v3":
         run_train_v3(blocks, n_keep=90)
+    elif args.mode == "train_v4":
+        run_train_v4(blocks, n_keep=90)
 
 
 if __name__ == "__main__":

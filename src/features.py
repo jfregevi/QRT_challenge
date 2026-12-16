@@ -9,7 +9,7 @@ import pandas as pd
 
 RET_COLS = [f"RET_{i}" for i in range(1, 21)]
 VOL_COLS = [f"SIGNED_VOLUME_{i}" for i in range(1, 21)]
-ALL_BLOCKS = ("base", "risk_shape", "momentum", "volume", "turnover", "cross_sectional", "allocation", "market_regime")
+ALL_BLOCKS = ("base", "risk_shape", "momentum", "volume", "turnover", "cross_sectional", "allocation", "market_regime", "factor_idio", "pca_ts")
 
 
 def _safe_nanmean(arr: np.ndarray, axis: int = 1) -> np.ndarray:
@@ -367,6 +367,127 @@ def _add_market_regime_block(
     feats["RET1_X_MKT_SKEW"] = (ret_1 * mkt_skew_ret1).astype(np.float32)
 
 
+def _add_factor_idio_block(
+    df: pd.DataFrame,
+    ret_mat: np.ndarray,
+    vol_mat: np.ndarray,
+    feats: dict[str, np.ndarray],
+) -> None:
+    """Within-TS market/group factor decomposition, 20d beta, idiosyncratic alpha, and multi-lag ranks."""
+    ts = df["TS"]
+
+    # 1. Market-level 20-day return matrix (within-TS mean of RET_1..RET_20)
+    mkt_ret_mat = (
+        df[RET_COLS].astype(np.float32).groupby(ts).transform("mean").to_numpy(dtype=np.float32)
+    )
+    valid = (~np.isnan(ret_mat)) & (~np.isnan(mkt_ret_mat))
+    r_c = np.where(valid, ret_mat, 0.0)
+    m_c = np.where(valid, mkt_ret_mat, 0.0)
+    cnt = np.maximum(valid.sum(axis=1).astype(np.float32), 1.0)
+    r_mean = r_c.sum(axis=1) / cnt
+    m_mean = m_c.sum(axis=1) / cnt
+    dr = np.where(valid, r_c - r_mean[:, None], 0.0)
+    dm = np.where(valid, m_c - m_mean[:, None], 0.0)
+    m_var = (dm * dm).sum(axis=1) / cnt
+    cov_rm = (dr * dm).sum(axis=1) / cnt
+    beta_mkt = np.clip(np.where(m_var > 1e-10, cov_rm / (m_var + 1e-10), 1.0), -3.0, 5.0).astype(np.float32)
+    feats["BETA_MKT_20"] = beta_mkt
+
+    # Beta-adjusted idiosyncratic return series
+    idio_mat = np.where(valid, ret_mat - beta_mkt[:, None] * mkt_ret_mat, np.nan).astype(np.float32)
+    idio_1 = np.where(np.isnan(idio_mat[:, 0]), 0.0, idio_mat[:, 0]).astype(np.float32)
+    idio_5 = _safe_nanmean(idio_mat[:, :5], axis=1)
+    idio_20 = _safe_nanmean(idio_mat, axis=1)
+    idio_std20 = _safe_nanstd(idio_mat, axis=1)
+    feats["IDIO_RET_1"] = idio_1
+    feats["IDIO_PERF_5"] = idio_5
+    feats["IDIO_PERF_20"] = idio_20
+    feats["IDIO_STD_20"] = idio_std20
+    feats["IDIO_SHARPE_20"] = (idio_20 / (idio_std20 + 1e-6)).astype(np.float32)
+    feats["IDIO_MOM_1_5"] = (idio_1 - idio_5).astype(np.float32)
+    feats["IDIO_MOM_5_20"] = (idio_5 - idio_20).astype(np.float32)
+
+    # 2. Group-level 20-day residual series (within TS, GROUP)
+    if "GROUP" in df.columns:
+        grp_ret_mat = (
+            df[RET_COLS].astype(np.float32).groupby([ts, df["GROUP"]]).transform("mean").to_numpy(dtype=np.float32)
+        )
+        g_idio = (ret_mat - grp_ret_mat).astype(np.float32)
+        g_idio_1 = np.where(np.isnan(g_idio[:, 0]), 0.0, g_idio[:, 0]).astype(np.float32)
+        g_idio_5 = _safe_nanmean(g_idio[:, :5], axis=1)
+        g_idio_20 = _safe_nanmean(g_idio, axis=1)
+        g_idio_std20 = _safe_nanstd(g_idio, axis=1)
+        feats["GRP_IDIO_RET_1"] = g_idio_1
+        feats["GRP_IDIO_PERF_5"] = g_idio_5
+        feats["GRP_IDIO_PERF_20"] = g_idio_20
+        feats["GRP_IDIO_SHARPE_20"] = (g_idio_20 / (g_idio_std20 + 1e-6)).astype(np.float32)
+        del grp_ret_mat, g_idio
+
+    # 3. Multi-lag cross-sectional ranks & z-scores (RET_2..5, SIGNED_VOLUME_2..3)
+    for lag_idx in (1, 2, 3, 4):
+        col_name = f"RET_{lag_idx + 1}"
+        arr = np.where(np.isnan(ret_mat[:, lag_idx]), 0.0, ret_mat[:, lag_idx]).astype(np.float32)
+        s = pd.Series(arr, index=df.index).groupby(ts)
+        ts_mean = s.transform("mean").to_numpy(dtype=np.float32)
+        ts_std = s.transform("std").replace(0.0, 1e-8).to_numpy(dtype=np.float32)
+        feats[f"{col_name}_TS_ZSCORE"] = ((arr - ts_mean) / (ts_std + 1e-8)).astype(np.float32)
+        feats[f"{col_name}_TS_PCTRANK"] = s.rank(pct=True, na_option="keep").fillna(0.5).to_numpy(dtype=np.float32)
+
+    for v_idx in (1, 2):
+        col_name = f"SIGNED_VOLUME_{v_idx + 1}"
+        arr = np.where(np.isnan(vol_mat[:, v_idx]), 0.0, vol_mat[:, v_idx]).astype(np.float32)
+        s = pd.Series(arr, index=df.index).groupby(ts)
+        feats[f"{col_name}_TS_PCTRANK"] = s.rank(pct=True, na_option="keep").fillna(0.5).to_numpy(dtype=np.float32)
+
+    del mkt_ret_mat, idio_mat
+    gc.collect()
+
+
+def _add_pca_ts_block(
+    df: pd.DataFrame,
+    ret_mat: np.ndarray,
+    vol_mat: np.ndarray,
+    feats: dict[str, np.ndarray],
+) -> None:
+    """Within-TS SVD/PCA projections (top-3 latent factors) and idiosyncratic residual norms."""
+    ts_codes = pd.Categorical(df["TS"]).codes
+    n_rows = len(df)
+    r_clean = np.where(np.isnan(ret_mat), 0.0, ret_mat).astype(np.float32)
+    v_clean = np.where(np.isnan(vol_mat), 0.0, vol_mat).astype(np.float32)
+
+    ret_pc = np.zeros((n_rows, 3), dtype=np.float32)
+    ret_res = np.zeros(n_rows, dtype=np.float32)
+    vol_pc = np.zeros((n_rows, 3), dtype=np.float32)
+
+    order = np.argsort(ts_codes, kind="mergesort")
+    sorted_ts = ts_codes[order]
+    splits = np.flatnonzero(np.diff(sorted_ts)) + 1
+    groups = np.split(order, splits)
+
+    for idx in groups:
+        if len(idx) < 5:
+            continue
+        R = r_clean[idx]
+        R_c = R - R.mean(axis=0, keepdims=True)
+        _, _, vt = np.linalg.svd(R_c, full_matrices=False)
+        k = min(3, vt.shape[0])
+        proj = R_c @ vt[:k].T
+        ret_pc[idx, :k] = proj
+        recon = proj @ vt[:k]
+        ret_res[idx] = np.sqrt(np.mean((R_c - recon) ** 2, axis=1))
+
+        V = v_clean[idx]
+        V_c = V - V.mean(axis=0, keepdims=True)
+        _, _, vtv = np.linalg.svd(V_c, full_matrices=False)
+        kv = min(3, vtv.shape[0])
+        vol_pc[idx, :kv] = V_c @ vtv[:kv].T
+
+    for j in range(3):
+        feats[f"RET_TS_PC{j+1}"] = ret_pc[:, j]
+        feats[f"VOL_TS_PC{j+1}"] = vol_pc[:, j]
+    feats["RET_TS_PCA_RESID_NORM"] = ret_res
+
+
 def build_features(
     df: pd.DataFrame,
     blocks: tuple[str, ...] | list[str] | None = None,
@@ -410,6 +531,10 @@ def build_features(
             _add_allocation_block(out, ret_mat, feats, oof_fold_assignments)
         if "market_regime" in active:
             _add_market_regime_block(out, ret_mat, feats)
+        if "factor_idio" in active:
+            _add_factor_idio_block(out, ret_mat, vol_mat, feats)
+        if "pca_ts" in active:
+            _add_pca_ts_block(out, ret_mat, vol_mat, feats)
     elif feature_set is not None:
         if feature_set in ("v1_ts_rel", "v2_full"):
             _add_cross_sectional_block(out, feats, include_legacy_ts_rel=True)
