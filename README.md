@@ -73,6 +73,37 @@ python -u src/train.py --mode formulations
 # 3. Train the v3 multi-model suite (causal top-90 features, hl=0, ExtraTrees + LGBM + CatBoost + XGB + LogReg) & ensemble
 python -u src/train.py --mode train_v3
 
-# 4. Run standalone ensembling (probability/logit averaging, nested meta-stacking, threshold calibration)
+# 4. Train the v4 multi-model suite (causal features + idiosyncratic factors)
+python -u src/train.py --mode train_v4
+
+# 5. Run standalone ensembling (probability/logit averaging, nested meta-stacking, threshold calibration)
 python -u src/ensemble.py
 ```
+
+Additional training options can be combined with `--weight-mode`, `--ts-decay-halflife`,
+`--n-seeds`, and `--prune`. Run `python -u src/train.py --help` for the complete CLI.
+
+---
+
+## Submission Files
+
+Generated predictions are stored in `results/submissions/` and use the challenge format:
+
+```text
+ROW_ID,target
+527073,0
+527074,1
+...
+```
+
+The file names identify the model or blend version:
+
+- `sub_v4_*`: submissions produced by the v4 pipeline.
+- `sub_v5_*`: later blend variants.
+- `sub_v6_*`: later blend variants using a 70/20/10 mixture.
+- `*_blend_optimal.csv`: probability blend selected as the strongest available blend.
+- `*_fullrefit.csv`: predictions from a model refitted on the available training data.
+- `*_stack.csv`: predictions from a stacking ensemble.
+
+Before submission, verify that `ROW_ID` matches `X_test.csv`, that the file contains exactly
+one binary prediction per test row, and that no missing values remain.
